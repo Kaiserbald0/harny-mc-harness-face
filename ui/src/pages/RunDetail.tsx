@@ -73,6 +73,20 @@ function RunDetail() {
       .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
   }, [runId])
 
+  const exportRunJson = () => {
+    if (run === null) return
+    const payload = { run, trace: trace ?? [] }
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json',
+    })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `run-${run.run_id}.json`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
   return (
     <section id="page">
       <p>
@@ -95,6 +109,9 @@ function RunDetail() {
                 PR #{run.pr_number}
               </a>
             )}
+            <button onClick={exportRunJson} disabled={trace === null}>
+              Export JSON
+            </button>
           </div>
           <p className="run-meta">
             started {formatTime(run.created_at)}
