@@ -7,7 +7,7 @@ import logging
 import os
 
 from harness import git
-from harness.get_plans import get_plans
+from harness.get_plan import get_plan
 from harness.implement import implement
 from harness.review import review
 from harness.role import PLANNER_CONSERVATIVE, PLANNER_EXPLORATIVE, IMPLEMENTER, REVIEWER, IMPLEMENTER_FIX, PR_REVIEWER
@@ -21,7 +21,7 @@ from harness.pr_review import pr_review, filter_actionable, format_review_commen
 from harness.trace import log_step, RunStep, StepStatus
 
 SPEC = """
-Build a simple API using golang. The APi is an health check for the service so it should respond to GET /health
+Build a simple API using golang. The API is an health check for the service so it should respond to GET /health
 """
 
 MAX_FIX_CYCLES = 2
@@ -51,24 +51,11 @@ def _run_pipeline(run_id: str, client: OpenAI) -> tuple[str, int | None, str | N
     else:
         spec_with_skills = SPEC
 
-
-    roles_list = [PLANNER_CONSERVATIVE, PLANNER_EXPLORATIVE]
-    plans = get_plans(spec=spec_with_skills, roles=roles_list, run_id=run_id, client=client)
-    print(f"\n=== {len(plans)} plans ===")
-    selected_plan, rational, selected_index = selector(
-        plans=plans,
-        spec=spec_with_skills,
-        run_id=run_id,
-        client=client,
-        model=os.getenv("SELECTOR_MODEL")
-    )
-    print(f"\n=== {len(plans)} plans ===")
-    print(f"\n=== selected plan: \n {selected_plan} ===")
-    print(f"\n=== rational: \n{rational} ===")
-    chosen_role = roles_list[selected_index]
+    plan = get_plan(spec=spec_with_skills, role=PLANNER_EXPLORATIVE, run_id=run_id, client=client)
+    print(f"\n=== {plan} plan ===")
     revised_plan = run_revision(
-        plan=selected_plan,
-        role=chosen_role,
+        plan=plan,
+        role=PLANNER_EXPLORATIVE,
         spec=spec_with_skills,
         run_id=run_id,
         client=client
