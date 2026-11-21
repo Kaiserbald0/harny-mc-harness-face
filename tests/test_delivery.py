@@ -1,4 +1,4 @@
-"""Regression tests for delivery gating in main.py.
+"""Regression tests for delivery gating and run modes in main.py.
 
 Offline: all LLM/git/verify stages are mocked. No push or PR can happen.
 Run from repo root:  PYTHONPATH=. .venv/bin/python tests/test_delivery.py
@@ -56,18 +56,24 @@ class DeliveryGateTests(unittest.TestCase):
 
         commit = SimpleNamespace(sha="abc123def", committed=True)
         patchers = [
+            mock.patch.object(sys, "argv", ["main.py"]),
             mock.patch("main.OpenAI"),
             mock.patch("main.git.ensure_repo"),
             mock.patch("main.git.create_branch", return_value="harny/test"),
             mock.patch("main.git.commit_all", return_value=commit),
             mock.patch("main.git.diff_against", return_value="diff --git a/main.go"),
             mock.patch("main.git.changed_files", return_value=["main.go"]),
-            mock.patch("main.get_plans", return_value=["plan1", "plan2"]),
-            mock.patch("main.selector", return_value=("plan1", "rationale", 0)),
+            mock.patch("main.get_plan", return_value="plan1"),
             mock.patch("main.run_revision", return_value="plan1"),
+            mock.patch("main.pr_review", return_value=[]),
             mock.patch("main.load_skills", return_value=[]),
             mock.patch("main.log_step"),
             mock.patch("main.sandbox_root", return_value=Path(self._tmp.name) / "sandbox"),
+            # keep the run row and trace export off disk
+            mock.patch("harness.db.init_db"),
+            mock.patch("harness.db.create_run"),
+            mock.patch("harness.db.finish_run"),
+            mock.patch("harness.db.export_run_jsonl"),
         ]
         for p in patchers:
             p.start()
@@ -132,6 +138,41 @@ class DeliveryGateTests(unittest.TestCase):
         self._run([finished_result()], VERIFY_PASS, [])
         self.push_branch.assert_called_once()
         self.wait.assert_not_called()
+
+    def test_plan_mode_stops_before_implementation(self):
+        with mock.patch.object(sys, "argv", ["main.py", "--mode", "plan"]), \
+                mock.patch("main.implement") as impl:
+            run_main()
+        impl.assert_not_called()
+        self.push_branch.assert_not_called()
+        self.open_pr.assert_not_called()
+        saved = list(Path("artifacts").glob("*/plan.md"))
+        self.assertEqual(len(saved), 1)
+        self.assertTrue(saved[0].with_name("spec.md").exists())
+
+    def test_code_mode_resumes_from_saved_plan(self):
+        plan_dir = Path("artifacts") / "fake-plan-run"
+        plan_dir.mkdir(parents=True)
+        (plan_dir / "plan.md").write_text("saved plan")
+        (plan_dir / "spec.md").write_text("saved spec")
+        with mock.patch.object(sys, "argv",
+                               ["main.py", "--mode", "code", "--from-run", "fake-plan-run"]), \
+                mock.patch("main.get_plan") as get_plan, \
+                mock.patch("main.run_revision") as revise, \
+                mock.patch("main.implement", side_effect=[finished_result()]), \
+                mock.patch("main.verify", return_value=VERIFY_PASS), \
+                mock.patch("main.review", return_value=[]):
+            run_main()
+        get_plan.assert_not_called()
+        revise.assert_not_called()
+        self.push_branch.assert_called_once()
+        self.open_pr.assert_called_once()
+
+    def test_code_mode_requires_from_run(self):
+        with mock.patch.object(sys, "argv", ["main.py", "--mode", "code"]):
+            with self.assertRaises(SystemExit):
+                run_main()
+        self.push_branch.assert_not_called()
 
 
 if __name__ == "__main__":

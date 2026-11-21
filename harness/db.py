@@ -20,7 +20,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     run_id        TEXT PRIMARY KEY,
     spec          TEXT NOT NULL,
-    status        TEXT NOT NULL,          -- running | complete | failed | stuck
+    status        TEXT NOT NULL,          -- running | planned | complete | failed | stuck
     created_at    REAL NOT NULL,
     completed_at  REAL,
     pr_number     INTEGER,

@@ -1,3 +1,4 @@
+import argparse
 import uuid
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from harness import git
 from harness.get_plan import get_plan
 from harness.implement import implement
 from harness.review import review
-from harness.role import PLANNER_CONSERVATIVE, PLANNER_EXPLORATIVE, IMPLEMENTER, REVIEWER, IMPLEMENTER_FIX, PR_REVIEWER
+from harness.role import PLANNER_EXPLORATIVE, IMPLEMENTER, REVIEWER, IMPLEMENTER_FIX, PR_REVIEWER
 from harness.run_revision import run_revision
 from harness.selector import selector
 from harness.verify import verify
@@ -27,8 +28,62 @@ Build a simple API using golang. The API is an health check for the service so i
 MAX_FIX_CYCLES = 2
 MAX_PR_FIX_CYCLES = 2
 
-def _run_pipeline(run_id: str, client: OpenAI) -> tuple[str, int | None, str | None]:
-    """Run the pipeline body. Returns (final_status, pr_number, pr_url)."""
+RUN_MODES = ("plan", "code", "all")
+PLAN_FILE = "plan.md"
+SPEC_FILE = "spec.md"
+
+
+def _artifact_dir(run_id: str) -> Path:
+    return Path("artifacts") / run_id
+
+
+def _save_plan(run_id: str, plan: str, spec: str) -> None:
+    """Persist the revised plan (+ the spec it was planned against) for a later 'code' run."""
+    artifact_dir = _artifact_dir(run_id)
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / PLAN_FILE).write_text(plan)
+    (artifact_dir / SPEC_FILE).write_text(spec)
+    log_step(
+        run_id=run_id, step=RunStep.ARTIFACT, turn=0, role="harness",
+        model="", temperature=0.0,
+        input_summary=f"mode=plan artifacts/{run_id}",
+        output=f"saved {PLAN_FILE} ({len(plan)} chars) and {SPEC_FILE} ({len(spec)} chars)",
+        status=StepStatus.OK,
+    )
+
+
+def _load_saved_plan(plan_run_id: str) -> tuple[str, str]:
+    """Load the revised plan and spec saved by a previous 'plan' run."""
+    artifact_dir = _artifact_dir(plan_run_id)
+    plan_path = artifact_dir / PLAN_FILE
+    spec_path = artifact_dir / SPEC_FILE
+    missing = [p.name for p in (plan_path, spec_path) if not p.exists()]
+    if missing:
+        raise FileNotFoundError(
+            f"--from-run {plan_run_id} has no saved plan: missing {', '.join(missing)} "
+            f"under {artifact_dir} (was that run started with --mode plan?)"
+        )
+    return plan_path.read_text(), spec_path.read_text()
+
+
+def _delivery_title(spec: str) -> str:
+    """First content line of a spec, skipping a leading <skills> block."""
+    lines = spec.splitlines()
+    if lines and lines[0].strip() == "<skills>":
+        for i, line in enumerate(lines):
+            if line.strip() == "</skills>":
+                lines = lines[i + 1:]
+                break
+    return next((line.strip() for line in lines if line.strip()), "automated change")
+
+
+def _run_pipeline(run_id: str, client: OpenAI, mode: str = "all", plan_run_id: str | None = None) -> tuple[str, int | None, str | None]:
+    """Run the pipeline body. Returns (final_status, pr_number, pr_url).
+
+    mode "plan": stop once the revised plan is ready (saved under artifacts/<run_id>/).
+    mode "code":  resume from a saved plan (--from-run) — implement, PR, PR fix loop.
+    mode "all":   the full pipeline (default).
+    """
     pr_number = None
     pr_url = None
     status = "complete"
@@ -51,16 +106,33 @@ def _run_pipeline(run_id: str, client: OpenAI) -> tuple[str, int | None, str | N
     else:
         spec_with_skills = SPEC
 
-    plan = get_plan(spec=spec_with_skills, role=PLANNER_EXPLORATIVE, run_id=run_id, client=client)
-    print(f"\n=== {plan} plan ===")
-    revised_plan = run_revision(
-        plan=plan,
-        role=PLANNER_EXPLORATIVE,
-        spec=spec_with_skills,
-        run_id=run_id,
-        client=client
-    )
-    print(f"\n=== revised plan: \n {revised_plan} ===")
+    if mode == "code":
+        if not plan_run_id:
+            raise ValueError("--mode code requires --from-run <run_id> of a previous 'plan' run")
+        revised_plan, spec_with_skills = _load_saved_plan(plan_run_id)
+        log_step(
+            run_id=run_id, step=RunStep.ARTIFACT, turn=0, role="harness",
+            model="", temperature=0.0,
+            input_summary=f"mode=code from={plan_run_id}",
+            output=f"loaded {PLAN_FILE} ({len(revised_plan)} chars) and {SPEC_FILE} ({len(spec_with_skills)} chars)",
+            status=StepStatus.OK,
+        )
+    else:
+        plan = get_plan(spec=spec_with_skills, role=PLANNER_EXPLORATIVE, run_id=run_id, client=client)
+        print(f"\n=== {plan} plan ===")
+        revised_plan = run_revision(
+            plan=plan,
+            role=PLANNER_EXPLORATIVE,
+            spec=spec_with_skills,
+            run_id=run_id,
+            client=client
+        )
+        print(f"\n=== revised plan: \n {revised_plan} ===")
+        if mode == "plan":
+            _save_plan(run_id, revised_plan, spec_with_skills)
+            return "planned", None, None
+
+    delivery_title = _delivery_title(spec_with_skills)
 
     result = implement(
         plan=revised_plan,
@@ -82,11 +154,11 @@ def _run_pipeline(run_id: str, client: OpenAI) -> tuple[str, int | None, str | N
         if result.files_written:
             commit = git.commit_all(
                 sandbox,
-                message=f"ai: {SPEC.strip().splitlines()[0][:72]} (run {run_id[:8]})",
+                message=f"ai: {delivery_title[:72]} (run {run_id[:8]})",
             )
             diff = git.diff_against(sandbox, base="main")
             changed = git.changed_files(sandbox, base="main")
-            artifact_dir = Path("artifacts") / run_id
+            artifact_dir = _artifact_dir(run_id)
             artifact_dir.mkdir(parents=True, exist_ok=True)
             (artifact_dir / "diff.patch").write_text(diff)
 
@@ -164,7 +236,7 @@ def _run_pipeline(run_id: str, client: OpenAI) -> tuple[str, int | None, str | N
 
     pr_number, pr_url = git.open_pr(
         sandbox, branch,
-        title=f"ai: {SPEC.strip().splitlines()[0][:60]}",
+        title=f"ai: {delivery_title[:60]}",
         body=f"Automated change from run `{run_id[:8]}`.\n\nDiff: `artifacts/{run_id}/diff.patch`",
     )
     log_step(
@@ -300,6 +372,21 @@ def main():
         format="%(asctime)s - %(levelname)s - %(message)s"
     )
 
+    parser = argparse.ArgumentParser(description="HarnyMcHarnessFace pipeline")
+    parser.add_argument(
+        "--mode", choices=RUN_MODES, default="all",
+        help="'plan': stop after the revised plan is saved; 'code': resume from a "
+             "saved plan (--from-run); 'all': full pipeline (default)",
+    )
+    parser.add_argument(
+        "--from-run", dest="plan_run_id", default=None, metavar="RUN_ID",
+        help="run_id of a previous --mode plan run whose saved plan should be used "
+             "(required for --mode code)",
+    )
+    args = parser.parse_args()
+    if args.mode == "code" and not args.plan_run_id:
+        parser.error("--mode code requires --from-run <run_id>")
+
     client = OpenAI(
         base_url=os.getenv("LLM_API_ENDPOINT"),
         api_key=os.getenv("LLM_API_KEY"),
@@ -309,16 +396,22 @@ def main():
 
     from harness import db
     db.init_db()
-    db.create_run(run_id, SPEC)
+    run_spec = SPEC
+    if args.mode == "code":
+        # fail fast (before the run row is created) if the saved plan is missing
+        _, run_spec = _load_saved_plan(args.plan_run_id)
+    db.create_run(run_id, run_spec)
 
     try:
-        status, pr_number, pr_url = _run_pipeline(run_id, client)
+        status, pr_number, pr_url = _run_pipeline(
+            run_id, client, mode=args.mode, plan_run_id=args.plan_run_id
+        )
     except Exception:
         status, pr_number, pr_url = "failed", None, None
         raise
     finally:
         db.finish_run(run_id, status=status, pr_number=pr_number, pr_url=pr_url)
-        export_path = Path("artifacts") / run_id / "trace.jsonl"
+        export_path = _artifact_dir(run_id) / "trace.jsonl"
         export_path.parent.mkdir(parents=True, exist_ok=True)
         db.export_run_jsonl(run_id, export_path)
 
