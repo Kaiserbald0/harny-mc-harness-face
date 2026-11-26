@@ -47,6 +47,7 @@ def normalize_findings(raw: list) -> list[dict]:
         out.append({
             "rule": rule,
             "severity": sev,
+            "location": str(f.get("location", "whole plan"))[:120],
             "reason": str(f.get("reason", ""))[:500],
         })
     return out
