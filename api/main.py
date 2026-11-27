@@ -1,19 +1,25 @@
-"""Minimal read-only HTTP API over trace.db for the UI app.
+"""Minimal HTTP API over trace.db for the UI app.
 
 Run from the repo root:
     .venv/bin/uvicorn api.main:app --reload --port 8765
 
-Read-only by design: the harness process owns the writer connection; we use
-harness.db.get_reader(), which opens trace.db in mode=ro. WAL journal mode on
-the DB lets both read and write proceed concurrently.
+Reads are served through harness.db.get_reader() (trace.db in mode=ro; WAL
+lets reads proceed while the harness writes). trace.db itself is only ever
+written by the harness: POST /api/runs does not touch the DB — it saves the
+submitted spec to disk and spawns main.py as a detached subprocess, so the
+spawned pipeline remains the sole owner of the writer connection.
 """
 
 import json
 import os
+import subprocess
 import sys
+import uuid
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field, model_validator
 
 # Make `from harness.db import ...` work when uvicorn is launched from the
 # repo root (or from anywhere else).
@@ -23,7 +29,45 @@ if str(_REPO_ROOT) not in sys.path:
 
 from harness.db import get_reader, _JSON_LIST_COLUMNS, _TRACE_COLUMNS  # noqa: E402
 
-app = FastAPI(title="Harny runs API", version="0.1.0")
+app = FastAPI(title="Harny runs API", version="0.2.0")
+
+RUNNING_STATUSES = ("running",)
+
+
+class NewRunRequest(BaseModel):
+    spec: str | None = Field(default=None, min_length=1)
+    mode: Literal["plan", "code", "all"] = "all"
+    from_run: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _check_mode_requirements(self):
+        if self.mode == "code":
+            if not self.from_run:
+                raise ValueError("mode 'code' requires from_run")
+        elif not self.spec or not self.spec.strip():
+            raise ValueError(f"mode '{self.mode}' requires a non-empty spec")
+        return self
+
+
+def _saved_plan_path(run_id: str) -> Path | None:
+    """Resolved plan.md path for a run, or None if run_id escapes artifacts/."""
+    artifacts_root = (_REPO_ROOT / "artifacts").resolve()
+    plan_path = (artifacts_root / run_id / "plan.md").resolve()
+    return plan_path if artifacts_root in plan_path.parents else None
+
+
+def _harness_python() -> Path:
+    """The venv interpreter (main.py needs 3.10+ syntax); fall back to ours."""
+    venv_python = _REPO_ROOT / ".venv" / "bin" / "python"
+    return venv_python if venv_python.exists() else Path(sys.executable)
+
+
+def _active_run_ids(reader) -> list[str]:
+    cur = reader.execute(
+        f"SELECT run_id FROM runs WHERE status IN ({', '.join('?' * len(RUNNING_STATUSES))})",
+        RUNNING_STATUSES,
+    )
+    return [row[0] for row in cur.fetchall()]
 
 
 def _row_to_dict(columns: tuple[str, ...], record: tuple) -> dict:
@@ -74,6 +118,75 @@ def get_run(run_id: str):
         return _row_to_dict(columns, record)
     finally:
         reader.close()
+
+
+@app.post("/api/runs", status_code=202)
+def create_run(body: NewRunRequest):
+    """Start a new run from the UI: save the spec, spawn the harness.
+
+    The subprocess (not this process) creates the run row and owns all
+    trace.db writes, so the run appears in the API a moment after this
+    endpoint returns. Only one run may be active at a time — the sandbox
+    repo and the writer connection are shared. Returns 202 with the
+    run_id to poll via GET /api/runs/{run_id}.
+    """
+    reader = get_reader()
+    try:
+        active = _active_run_ids(reader)
+    finally:
+        reader.close()
+    if active:
+        raise HTTPException(
+            status_code=409,
+            detail=f"a run is already in progress: {active[0]}",
+        )
+
+    run_id = str(uuid.uuid4())
+    request_dir = _REPO_ROOT / "artifacts" / "requests" / run_id
+    request_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        str(_harness_python()), str(_REPO_ROOT / "main.py"),
+        "--mode", body.mode,
+        "--run-id", run_id,
+    ]
+    if body.mode == "code":
+        plan_path = _saved_plan_path(body.from_run)
+        if plan_path is None or not plan_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"no saved plan for run {body.from_run}",
+            )
+        cmd += ["--from-run", body.from_run]
+    else:
+        spec_path = request_dir / "spec.md"
+        spec_path.write_text(body.spec)
+        cmd += ["--spec-file", str(spec_path)]
+
+    log_path = request_dir / "run.log"
+    with open(log_path, "w") as log:
+        subprocess.Popen(
+            cmd,
+            cwd=_REPO_ROOT,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,  # survive uvicorn reloads/shutdown
+        )
+    return {"run_id": run_id, "status": "running"}
+
+
+@app.get("/api/runs/{run_id}/plan")
+def get_run_plan(run_id: str):
+    """The saved plan of a --mode plan run (artifacts/<run_id>/plan.md).
+
+    404 when the run has no saved plan (e.g. full runs, or the plan-phase run
+    still in progress). run_id is a path segment here, so it is resolved and
+    containment-checked before touching the filesystem.
+    """
+    plan_path = _saved_plan_path(run_id)
+    if plan_path is None or not plan_path.is_file():
+        raise HTTPException(status_code=404, detail=f"no saved plan for run {run_id}")
+    return {"run_id": run_id, "plan": plan_path.read_text()}
 
 
 @app.get("/api/runs/{run_id}/trace")

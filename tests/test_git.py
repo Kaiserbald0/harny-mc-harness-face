@@ -19,3 +19,10 @@ print(path)
 print(c)
 print(git.diff_against(sandbox))
 print(git.changed_files(sandbox))
+
+# ensure_repo must create a missing sandbox dir (regression: git init ran with
+# cwd=missing, failed silently, and the run died at the base commit)
+missing = Path(f"/tmp/git-test-missing-{run_id[:8]}")
+git.ensure_repo(missing)
+assert (missing / ".git").is_dir(), f"{missing} was not initialized"
+print(missing)

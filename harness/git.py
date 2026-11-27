@@ -35,8 +35,11 @@ def ensure_repo(sandbox: Path, base: str = "main") -> bool:
     sandbox = sandbox.resolve()
     changed = False
 
+    sandbox.mkdir(parents=True, exist_ok=True)
     if not (sandbox / ".git").exists():
-        _run(["git", "init", "-b", base], sandbox)
+        rc, _, err = _run(["git", "init", "-b", base], sandbox)
+        if rc != 0:
+            raise RuntimeError(f"git init failed in {sandbox}: {err}")
         changed = True
 
     rc, _, _ = _run(["git", "config", "--get", "user.email"], sandbox)

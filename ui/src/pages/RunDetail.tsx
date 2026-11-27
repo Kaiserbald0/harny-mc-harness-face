@@ -1,6 +1,14 @@
 import { useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
-import { getRun, getRunTrace, type Run, type TraceRow } from '../api'
+import { Link, useNavigate, useParams } from 'react-router-dom'
+import {
+  createRun,
+  getRun,
+  getRunPlan,
+  getRunTrace,
+  HttpError,
+  type Run,
+  type TraceRow,
+} from '../api'
 import {
   formatDurationMs,
   formatSpan,
@@ -59,18 +67,56 @@ function RunDetail() {
   const { runId = '' } = useParams()
   const [run, setRun] = useState<Run | null>(null)
   const [trace, setTrace] = useState<TraceRow[] | null>(null)
+  const [plan, setPlan] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [resuming, setResuming] = useState(false)
+  const [resumeError, setResumeError] = useState<string | null>(null)
+  const navigate = useNavigate()
 
   useEffect(() => {
+    let cancelled = false
+    let timer: number | undefined
+
+    const tick = () => {
+      const runP = getRun(runId).catch((e: unknown) => e as Error)
+      const traceP = getRunTrace(runId).catch((e: unknown) => e as Error)
+      const planP = getRunPlan(runId).catch((e: unknown) => e as Error)
+      void Promise.all([runP, traceP, planP]).then(
+        ([runRes, traceRes, planRes]) => {
+          if (cancelled) return
+          // keep polling while the run row is not registered yet (404) or running
+          let active = true
+          if (runRes instanceof Error) {
+            if (!(runRes instanceof HttpError && runRes.status === 404)) {
+              setError(runRes.message)
+            }
+          } else {
+            setError(null)
+            setRun(runRes)
+            active = runRes.status === 'running'
+          }
+          if (!(traceRes instanceof Error)) {
+            setTrace(traceRes.rows)
+          }
+          if (!(planRes instanceof Error)) {
+            setPlan(planRes.plan)
+          }
+          if (active) {
+            timer = window.setTimeout(tick, 3000)
+          }
+        },
+      )
+    }
+
     setRun(null)
     setTrace(null)
+    setPlan(null)
     setError(null)
-    getRun(runId)
-      .then(setRun)
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
-    getRunTrace(runId)
-      .then((t) => setTrace(t.rows))
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+    tick()
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
   }, [runId])
 
   const exportRunJson = () => {
@@ -85,6 +131,18 @@ function RunDetail() {
     a.download = `run-${run.run_id}.json`
     a.click()
     URL.revokeObjectURL(url)
+  }
+
+  const resumeRun = () => {
+    if (run === null) return
+    setResuming(true)
+    setResumeError(null)
+    createRun(null, 'code', run.run_id)
+      .then((newRun) => navigate(`/runs/${newRun.run_id}`))
+      .catch((e: unknown) =>
+        setResumeError(e instanceof Error ? e.message : String(e)),
+      )
+      .finally(() => setResuming(false))
   }
 
   return (
@@ -119,6 +177,29 @@ function RunDetail() {
               ` · took ${formatSpan(run.created_at, run.completed_at)}`}
           </p>
           <pre className="run-spec">{run.spec}</pre>
+          {plan !== null && (
+            <>
+              <h2 className="trace-title">Saved plan</h2>
+              <pre className="run-spec">{plan}</pre>
+              {run.status === 'planned' && (
+                <div className="plan-resume">
+                  <button onClick={resumeRun} disabled={resuming}>
+                    {resuming ? 'Starting…' : 'Run code phase'}
+                  </button>
+                  <span>
+                    or via CLI:{' '}
+                    <code>
+                      .venv/bin/python main.py --mode code --from-run{' '}
+                      {run.run_id}
+                    </code>
+                  </span>
+                  {resumeError !== null && (
+                    <span className="error">{resumeError}</span>
+                  )}
+                </div>
+              )}
+            </>
+          )}
         </>
       )}
 

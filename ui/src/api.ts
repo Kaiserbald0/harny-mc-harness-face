@@ -33,13 +33,48 @@ export interface TraceRow {
   chosen_plan: string | null
 }
 
+export class HttpError extends Error {
+  status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'HttpError'
+    this.status = status
+  }
+}
+
 async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url)
   if (!res.ok) {
     const body = await res.text()
-    throw new Error(`GET ${url} -> ${res.status}: ${body.slice(0, 200)}`)
+    throw new HttpError(res.status, `GET ${url} -> ${res.status}: ${body.slice(0, 200)}`)
   }
   return (await res.json()) as T
+}
+
+export type RunMode = 'plan' | 'code' | 'all'
+
+export interface NewRun {
+  run_id: string
+  status: string
+}
+
+/** Start a run. `spec` is required for plan/all; `fromRun` for mode 'code'. */
+export async function createRun(
+  spec: string | null,
+  mode: RunMode,
+  fromRun?: string,
+): Promise<NewRun> {
+  const res = await fetch('/api/runs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ spec, mode, from_run: fromRun ?? null }),
+  })
+  if (!res.ok) {
+    const body = await res.text()
+    throw new HttpError(res.status, `POST /api/runs -> ${res.status}: ${body.slice(0, 200)}`)
+  }
+  return (await res.json()) as NewRun
 }
 
 export function listRuns(): Promise<Run[]> {
@@ -54,4 +89,14 @@ export function getRunTrace(
   runId: string,
 ): Promise<{ run_id: string; rows: TraceRow[] }> {
   return getJson(`/api/runs/${encodeURIComponent(runId)}/trace`)
+}
+
+export interface RunPlan {
+  run_id: string
+  plan: string
+}
+
+/** The saved plan of a plan-mode run. Throws HttpError(404) if there is none. */
+export function getRunPlan(runId: string): Promise<RunPlan> {
+  return getJson(`/api/runs/${encodeURIComponent(runId)}/plan`)
 }

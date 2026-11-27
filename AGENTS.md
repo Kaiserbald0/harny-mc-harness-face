@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository.
 
 ## Project overview
 
-**HarnyMcHarnessFace** is an autonomous LLM coding harness written in Python. Given a spec (hardcoded as `SPEC` in `main.py`), it orchestrates a pipeline of LLM agents — planners, a selector, a critic, an implementer, and a reviewer — that write code into a sandboxed git repository, verify it with deterministic checks, and push a branch plus open a pull request. The name is a play on "Boaty McBoatface".
+**HarnyMcHarnessFace** is an autonomous LLM coding harness written in Python. Given a spec (from the UI, `--spec-file`, or the `SPEC` constant in `main.py`), it orchestrates a pipeline of LLM agents — planners, a selector, a critic, an implementer, and a reviewer — that write code into a sandboxed git repository, verify it with deterministic checks, and push a branch plus open a pull request. The name is a play on "Boaty McBoatface".
 
 Alongside the pipeline there is a small observability surface: a read-only FastAPI server (`api/`) and a React UI (`ui/`) that let a human browse runs and their traces.
 
@@ -29,12 +29,13 @@ The pipeline is:
 - **React 19 + TypeScript + Vite + react-router-dom** for the UI (`ui/`).
 - Each pipeline stage (role) has its own model, chosen via env vars (see below). Temperatures are fixed per role in `harness/role.py`.
 - Agents that touch the filesystem never get a shell — they get three tools only: `read_file`, `write_file`, `list_dir`, all path-confined to the sandbox root (`harness/tool.py`).
-- Every LLM call, verify run, git step, and PR step is written as one row to the `trace_rows` table in **`trace.db` (SQLite, WAL mode)** via `harness/trace.py` → `harness/db.py`. This is the primary observability surface; per-run exports also land in `artifacts/<run_id>/trace.jsonl` at the end of a run.
+- Every LLM call, verify run, git step, and PR step is written as one row to the `trace_rows` table in **`trace.db` (SQLite, WAL mode)** via `harness/trace.py` → `harness/db.py`. This is the primary observability surface; per-run exports also land in `artifacts/<run_id>/trace.jsonl` at the end of a run. Unhandled pipeline failures (e.g. an LLM API error) are traced as a single `failure` row — exception type in `input_summary`, traceback tail in `output` — so the UI shows why a run died, not just its `failed` status.
 
 ## Repository layout
 
 ```
-main.py              Entrypoint: the full pipeline orchestration (edit SPEC here)
+main.py              Entrypoint: the pipeline orchestration. Flags: --mode {plan,code,all},
+                     --from-run, --spec-file (spec from file instead of SPEC), --run-id
 harness/
   role.py            Role model (frozen pydantic) + all system prompts
   llm_call.py        Consolidated single-call LLM helpers (call_json, call_text) with tracing;
@@ -66,12 +67,15 @@ harness/
                      (log_step writes to trace.db via harness/db.py)
   memory.py          Loads skills from memory/skills/*.json, formats them for prompts
 api/
-  main.py            Read-only FastAPI server over trace.db for the UI:
-                     GET /api/runs, GET /api/runs/{run_id}, GET /api/runs/{run_id}/trace
+  main.py            FastAPI server over trace.db for the UI: GET /api/runs,
+                     GET /api/runs/{run_id}, GET /api/runs/{run_id}/trace,
+                     GET /api/runs/{run_id}/plan (saved plan of a plan-mode run), and
+                     POST /api/runs (spawns the harness as a subprocess — see below)
 ui/                  React 19 + Vite + react-router app (run browser):
   src/api.ts         Typed fetch wrappers for the API endpoints
   src/format.ts      Shared time/duration formatting helpers
-  src/pages/         RunsList (/) and RunDetail (/runs/:runId)
+  src/pages/         RunsList (/, with a "new run" form: spec + plan/full mode) and
+                     RunDetail (/runs/:runId, polls while the run is active)
 memory/skills/       Learned skill entries (JSON: id, trigger, content, scope, status)
 tests/               Manual/integration scripts (see "Testing" below)
 artifacts/<run_id>/  Per-run outputs (diff.patch, trace.jsonl export)
@@ -108,7 +112,7 @@ Running `main.py` end-to-end requires: a reachable LLM endpoint, the `go` toolch
 .venv/bin/uvicorn api.main:app --reload --port 8765   # from the repo root
 ```
 
-Read-only by design: it uses `harness.db.get_reader()`, which opens `trace.db` in `mode=ro`; WAL mode lets it read while a pipeline run is writing. Endpoints: `GET /api/runs` (optional `?status=`, `?limit=`), `GET /api/runs/{run_id}`, `GET /api/runs/{run_id}/trace`. Keep it read-only — the harness owns the writer connection. Interactive docs at `http://localhost:8765/docs`.
+Reads are served through `harness.db.get_reader()` (`trace.db` in `mode=ro`; WAL mode lets reads proceed while the harness writes). Endpoints: `GET /api/runs` (optional `?status=`, `?limit=`), `GET /api/runs/{run_id}`, `GET /api/runs/{run_id}/trace`, `GET /api/runs/{run_id}/plan` (returns `{"plan": str}` for runs that saved one — plan mode only; `run_id` is containment-checked before touching `artifacts/`), and `POST /api/runs` with body `{"spec": str, "mode": "plan"|"all"|"code", "from_run"?: str}` (202 → `{"run_id"}`; 409 while another run is `running`). `spec` is required for plan/all; `code` resumes a saved plan and requires `from_run` (404 if that run has no `plan.md` — the UI's "Run code phase" button on planned runs uses this). The POST endpoint never writes `trace.db` — it saves the spec to `artifacts/requests/<run_id>/spec.md` (plan/all only), spawns `main.py --mode <mode> --spec-file <path> --run-id <id>` (`--from-run <id>` instead of `--spec-file` for code mode) as a detached subprocess (stdout/stderr → `artifacts/requests/<run_id>/run.log`), and the spawned pipeline creates the run row, remaining the sole owner of the writer connection. Interactive docs at `http://localhost:8765/docs`.
 
 ### UI (`ui/`)
 

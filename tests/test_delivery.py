@@ -19,6 +19,7 @@ from unittest import mock
 import main
 from harness.implement import ImplementationResult
 from harness.pr import CompletionResult
+from harness.trace import RunStep, StepStatus
 from harness.verify import VerifyResult
 
 
@@ -138,6 +139,21 @@ class DeliveryGateTests(unittest.TestCase):
         self._run([finished_result()], VERIFY_PASS, [])
         self.push_branch.assert_called_once()
         self.wait.assert_not_called()
+
+    def test_pipeline_failure_is_traced(self):
+        with mock.patch("main.implement", side_effect=RuntimeError("llm down")), \
+                mock.patch("main.verify", return_value=VERIFY_PASS), \
+                mock.patch("main.review", return_value=[]):
+            with self.assertRaises(RuntimeError):
+                run_main()
+        failure_rows = [
+            c for c in main.log_step.call_args_list
+            if c.kwargs.get("step") == RunStep.FAILURE
+        ]
+        self.assertEqual(len(failure_rows), 1)
+        self.assertEqual(failure_rows[0].kwargs["status"], StepStatus.ERROR)
+        self.assertIn("unhandled RuntimeError", failure_rows[0].kwargs["input_summary"])
+        self.assertIn("RuntimeError: llm down", failure_rows[0].kwargs["output"])
 
     def test_plan_mode_stops_before_implementation(self):
         with mock.patch.object(sys, "argv", ["main.py", "--mode", "plan"]), \

@@ -1,10 +1,11 @@
 import argparse
+import logging
+import traceback
 import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import OpenAI
-import logging
 import os
 
 from harness import git
@@ -13,7 +14,6 @@ from harness.implement import implement
 from harness.review import review
 from harness.role import PLANNER_EXPLORATIVE, IMPLEMENTER, REVIEWER, IMPLEMENTER_FIX, PR_REVIEWER
 from harness.run_revision import run_revision
-from harness.selector import selector
 from harness.verify import verify
 from harness.tool import sandbox_root
 from harness.memory import load_skills, format_for_prompt
@@ -22,7 +22,7 @@ from harness.pr_review import pr_review, filter_actionable, format_review_commen
 from harness.trace import log_step, RunStep, StepStatus
 
 SPEC = """
-Build a simple API using golang. The API is an health check for the service so it should respond to GET /health
+Build a simple API using golang. The API is an endpoint to return a random number
 """
 
 MAX_FIX_CYCLES = 2
@@ -77,7 +77,22 @@ def _delivery_title(spec: str) -> str:
     return next((line.strip() for line in lines if line.strip()), "automated change")
 
 
-def _run_pipeline(run_id: str, client: OpenAI, mode: str = "all", plan_run_id: str | None = None) -> tuple[str, int | None, str | None]:
+def _log_run_failure(run_id: str, mode: str, error: Exception) -> None:
+    """Trace an unhandled pipeline failure (e.g. an LLM API error) so the UI
+    shows why the run died, not just the 'failed' status. Never raises."""
+    try:
+        log_step(
+            run_id=run_id, step=RunStep.FAILURE, turn=0, role="harness",
+            model="", temperature=0.0,
+            input_summary=f"mode={mode} · unhandled {type(error).__name__}",
+            output=traceback.format_exc()[-2000:],
+            status=StepStatus.ERROR,
+        )
+    except Exception:
+        logging.warning("could not trace run failure", exc_info=True)
+
+
+def _run_pipeline(run_id: str, client: OpenAI, mode: str = "all", plan_run_id: str | None = None, spec: str = SPEC) -> tuple[str, int | None, str | None]:
     """Run the pipeline body. Returns (final_status, pr_number, pr_url).
 
     mode "plan": stop once the revised plan is ready (saved under artifacts/<run_id>/).
@@ -95,16 +110,16 @@ def _run_pipeline(run_id: str, client: OpenAI, mode: str = "all", plan_run_id: s
     skills = load_skills(scope="global")
     skills_block = format_for_prompt(skills)
     if skills:
-        spec_with_skills = f"{skills_block}\n\n{SPEC}"
+        spec_with_skills = f"{skills_block}\n\n{spec}"
         log_step(
             run_id=run_id, step=RunStep.RETRIEVAL, turn=0, role="librarian",
             model="", temperature=0.0,
-            input_summary=SPEC[:500],
+            input_summary=spec[:500],
             output=f"injected {len(skills)} skills: {[s.id for s in skills]}",
             status=StepStatus.OK,
         )
     else:
-        spec_with_skills = SPEC
+        spec_with_skills = spec
 
     if mode == "code":
         if not plan_run_id:
@@ -383,20 +398,38 @@ def main():
         help="run_id of a previous --mode plan run whose saved plan should be used "
              "(required for --mode code)",
     )
+    parser.add_argument(
+        "--spec-file", default=None, metavar="PATH",
+        help="read the spec from this file instead of the built-in SPEC constant",
+    )
+    parser.add_argument(
+        "--run-id", default=None, metavar="RUN_ID",
+        help="use this run_id instead of generating one (used by the UI API)",
+    )
     args = parser.parse_args()
     if args.mode == "code" and not args.plan_run_id:
         parser.error("--mode code requires --from-run <run_id>")
+
+    if args.spec_file:
+        try:
+            spec = Path(args.spec_file).read_text()
+        except OSError as e:
+            parser.error(f"cannot read --spec-file: {e}")
+    else:
+        spec = SPEC
+    if not spec.strip():
+        parser.error("spec is empty")
 
     client = OpenAI(
         base_url=os.getenv("LLM_API_ENDPOINT"),
         api_key=os.getenv("LLM_API_KEY"),
     )
 
-    run_id = str(uuid.uuid4())
+    run_id = args.run_id or str(uuid.uuid4())
 
     from harness import db
     db.init_db()
-    run_spec = SPEC
+    run_spec = spec
     if args.mode == "code":
         # fail fast (before the run row is created) if the saved plan is missing
         _, run_spec = _load_saved_plan(args.plan_run_id)
@@ -404,10 +437,11 @@ def main():
 
     try:
         status, pr_number, pr_url = _run_pipeline(
-            run_id, client, mode=args.mode, plan_run_id=args.plan_run_id
+            run_id, client, mode=args.mode, plan_run_id=args.plan_run_id, spec=spec
         )
-    except Exception:
+    except Exception as e:
         status, pr_number, pr_url = "failed", None, None
+        _log_run_failure(run_id, args.mode, e)
         raise
     finally:
         db.finish_run(run_id, status=status, pr_number=pr_number, pr_url=pr_url)

@@ -26,6 +26,7 @@ class RunStep(str, Enum):
     PR_REVIEW = "pr_review"
     PR_FIX = "pr_fix"
     ARTIFACT = "artifact"
+    FAILURE = "failure"
 
 class TraceRow(BaseModel):
     ts: float = Field(default_factory=time.time)
