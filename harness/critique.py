@@ -34,8 +34,10 @@ R6 Executability: every step must describe an action that can actually be perfor
    - Two steps that perform the same action ("start the server" and "run the server").
    - Two steps that conflict — one creates a file, another assumes a different name
      or structure for it.
-   - A step that describes verification ("run the tests", "curl the endpoint") as if
-     it were implementation.
+   - A step that describes verification ("run go test", "run go mod tidy",
+     "curl the endpoint") or any other shell command ("run `go mod init`")
+     as if it were implementation. Command-execution steps are always
+     severity major — the implementer has no shell and cannot run them.
 
 Severity:
 - blocker: executing the plan as written would fail to satisfy a requirement in the spec.

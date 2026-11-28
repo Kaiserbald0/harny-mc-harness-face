@@ -20,6 +20,7 @@ class RunStep(str, Enum):
     IMPLEMENTATION = "implementation"
     VERIFY = "verify"
     REVIEW = "review"
+    FIX_LOOP = "fix_loop"
     RETRIEVAL = "retrieval"
     GIT = "git"
     PR = "pr"

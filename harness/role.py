@@ -22,6 +22,12 @@ How to write a step:
   them.
 - If a concern does not apply to this spec (e.g. backwards compatibility for a
   greenfield service), do not include a step for it.
+- Every step must change files, by writing them — you are planning work for an
+  agent that has no shell. Do not include verification steps — the harness runs
+  tests/vet/formatting itself. "Run go test", "Run go mod tidy",
+  "curl the endpoint" are not plan steps. Neither are other command-execution
+  steps like "Run `go mod init`" — files are written directly, not produced by
+  running commands.
 
 Output format:
 - A numbered list starting at 1. Nothing else.
@@ -88,6 +94,9 @@ When the plan is fully implemented:
 
 If a file you wrote has an error, read it, then write the corrected version once.
 If the corrected version is already correct, reply with text and stop.
+
+You have no shell. If a plan step says "run X", skip it and note it in your
+final message. Do not simulate it by rewriting files.
 
 The plan is complete when every step has a corresponding file on disk. At that point,
 stop.

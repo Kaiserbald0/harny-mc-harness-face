@@ -100,6 +100,24 @@ def verify(sandbox: Path, run_id: str, language: str | None = None) -> VerifyRes
             r["exit"] = 1
             r["reason"] = f"{c.name} reported issues"
 
+    # A failing fail_if_output check (e.g. `gofmt -l` listing unformatted files)
+    # is auto-fixable: run the profile's format_fix once in the sandbox, re-run
+    # the failed check, and record the fix as its own command entry. The caller
+    # is responsible for committing any reformatting before review.
+    if profile.format_fix and any(
+        c.fail_if_output and r["exit"] != 0 for c, r in zip(profile.checks, results)
+    ):
+        fix = _run(profile.format_fix, sandbox, name="format_fix")
+        if fix["exit"] == 0:
+            for i, (c, r) in enumerate(zip(profile.checks, results)):
+                if c.fail_if_output and r["exit"] != 0:
+                    rerun = _run(c.cmd, sandbox, name=c.name)
+                    if c.fail_if_output and rerun["exit"] == 0 and rerun["output_tail"].strip():
+                        rerun["exit"] = 1
+                        rerun["reason"] = f"{c.name} reported issues"
+                    results[i] = rerun
+            results.append(fix)
+
     passed = all(r["exit"] == 0 for r in results)
     summary = "; ".join(
         f"{r['name']}:{'ok' if r['exit'] == 0 else 'FAIL'}" for r in results

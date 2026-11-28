@@ -159,6 +159,7 @@ def _run_pipeline(run_id: str, client: OpenAI, mode: str = "all", plan_run_id: s
     )
     implementation_finished = result.finished
     diff, changed = "", []
+    prev_fingerprint: str | None = None
     if not result.finished:
         print(f"WARN: implementer did not finish after {result.turns_used} turns")
         print(f"      files written so far: {result.files_written}")
@@ -166,28 +167,47 @@ def _run_pipeline(run_id: str, client: OpenAI, mode: str = "all", plan_run_id: s
         print(f"implementer finished in {result.turns_used} turns")
         print(f"files: {result.files_written}")
         print(f"final text: {result.final_text[:200]}")
-        if result.files_written:
-            commit = git.commit_all(
-                sandbox,
-                message=f"ai: {delivery_title[:72]} (run {run_id[:8]})",
-            )
-            diff = git.diff_against(sandbox, base="main")
-            changed = git.changed_files(sandbox, base="main")
-            artifact_dir = _artifact_dir(run_id)
-            artifact_dir.mkdir(parents=True, exist_ok=True)
-            (artifact_dir / "diff.patch").write_text(diff)
+    # Commit whatever the implementer wrote BEFORE verify/review so the
+    # reviewer sees a real diff. Not gated on result.finished — partial
+    # output is still the state review must look at.
+    if result.files_written:
+        commit = git.commit_all(
+            sandbox,
+            message=f"ai: {delivery_title[:72]} (run {run_id[:8]})",
+        )
+        diff = git.diff_against(sandbox, base="main")
+        changed = git.changed_files(sandbox, base="main")
+        prev_fingerprint = git.content_fingerprint(sandbox, result.files_written)
+        artifact_dir = _artifact_dir(run_id)
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        (artifact_dir / "diff.patch").write_text(diff)
 
-            log_step(
-                run_id=run_id, step=RunStep.GIT, turn=0, role="harness",
-                model="", temperature=0.0, input_summary=branch,
-                output=f"commit={commit.sha[:8]} files={len(changed)} diff_bytes={len(diff)} artifact={artifact_dir}/diff.patch",
-                status=StepStatus.OK if commit.committed else StepStatus.EMPTY,
-            )
+        log_step(
+            run_id=run_id, step=RunStep.GIT, turn=0, role="harness",
+            model="", temperature=0.0, input_summary=branch,
+            output=f"commit={commit.sha[:8]} files={len(changed)} diff_bytes={len(diff)} finished={result.finished} artifact={artifact_dir}/diff.patch",
+            status=StepStatus.OK if commit.committed else StepStatus.EMPTY,
+        )
 
     verify_result = None
     blockers: list[dict] = []
     for cycle in range(MAX_FIX_CYCLES):
         verify_result = verify(sandbox, run_id=run_id, language="go")
+        # verify() may have reformatted files (format_fix). Commit that AFTER
+        # verify returns and before review, so diff and tree stay in sync.
+        if any(
+            c.get("name") == "format_fix" and c.get("exit") == 0
+            for c in verify_result.commands
+        ):
+            commit = git.commit_all(sandbox, message=f"ai: format fix (cycle {cycle})")
+            diff = git.diff_against(sandbox, base="main")
+            changed = git.changed_files(sandbox, base="main")
+            log_step(
+                run_id=run_id, step=RunStep.GIT, turn=0, role="harness",
+                model="", temperature=0.0, input_summary=branch,
+                output=f"commit={commit.sha[:8]} files={len(changed)} diff_bytes={len(diff)} format_fix=true",
+                status=StepStatus.OK if commit.committed else StepStatus.EMPTY,
+            )
         findings = review(
             spec=spec_with_skills, plan=revised_plan, path=sandbox,
             verify_result=verify_result, role=REVIEWER,
@@ -216,19 +236,32 @@ def _run_pipeline(run_id: str, client: OpenAI, mode: str = "all", plan_run_id: s
             print(f"implementer fix cycle {cycle} finished in {result.turns_used} turns")
             print(f"files: {result.files_written}")
             print(f"final text: {result.final_text[:200]}")
-            if result.files_written:
-                commit = git.commit_all(
-                    sandbox,
-                    message=f"ai: fix cycle {cycle} — {len(blockers)} findings",
-                )
-                diff = git.diff_against(sandbox, base="main")
-                changed = git.changed_files(sandbox, base="main")
+        if result.files_written:
+            # Stop the loop if the fix cycle rewrote byte-identical content —
+            # verify/review would run on input they already judged.
+            fingerprint = git.content_fingerprint(sandbox, result.files_written)
+            if fingerprint == prev_fingerprint:
                 log_step(
-                    run_id=run_id, step=RunStep.GIT, turn=0, role="harness",
-                    model="", temperature=0.0, input_summary=branch,
-                    output=f"commit={commit.sha[:8]} files={len(changed)} diff_bytes={len(diff)}",
-                    status=StepStatus.OK if commit.committed else StepStatus.EMPTY,
+                    run_id=run_id, step=RunStep.FIX_LOOP, turn=cycle,
+                    role="loop_controller", model="", temperature=0.0,
+                    input_summary=f"fix cycle {cycle} files={len(result.files_written)}",
+                    output="fix cycle produced byte-identical output",
+                    status=StepStatus.RETRY,
                 )
+                break
+            prev_fingerprint = fingerprint
+            commit = git.commit_all(
+                sandbox,
+                message=f"ai: fix cycle {cycle} — {len(blockers)} findings",
+            )
+            diff = git.diff_against(sandbox, base="main")
+            changed = git.changed_files(sandbox, base="main")
+            log_step(
+                run_id=run_id, step=RunStep.GIT, turn=0, role="harness",
+                model="", temperature=0.0, input_summary=branch,
+                output=f"commit={commit.sha[:8]} files={len(changed)} diff_bytes={len(diff)} finished={result.finished}",
+                status=StepStatus.OK if commit.committed else StepStatus.EMPTY,
+            )
 
     if not implementation_finished:
         raise RuntimeError(

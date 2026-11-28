@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import subprocess
@@ -149,3 +150,23 @@ def changed_files(sandbox: Path, base: str = "main", head: str = "HEAD") -> list
 def current_branch(sandbox: Path) -> str:
     _, out, _ = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], sandbox)
     return out.strip()
+
+
+def content_fingerprint(sandbox: Path, files: list[str]) -> str:
+    """Hash the on-disk content of exactly `files` (sandbox-relative paths).
+    Used to detect fix cycles that rewrote byte-identical content. Hashes only
+    the given files, never the whole tree, so unrelated rewrites (e.g. a
+    formatter touching other files) do not change the fingerprint."""
+    sandbox = Path(sandbox).resolve()
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        p = sandbox / rel
+        try:
+            content = p.read_bytes()
+        except OSError:
+            content = b""
+        h.update(rel.encode())
+        h.update(b"\0")
+        h.update(content)
+        h.update(b"\0")
+    return h.hexdigest()
